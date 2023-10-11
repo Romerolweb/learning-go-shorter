@@ -1,1 +1,7 @@
-package learning_go_shorter
+package main
+
+import "go-shorter/model"
+
+func main() {
+	model.Setup()
+}
