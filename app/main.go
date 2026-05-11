@@ -1,34 +1,85 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"go-shorter/auth"
+	"go-shorter/config"
+	"go-shorter/httpapi"
 	"go-shorter/model"
+	"go-shorter/shorten"
+	"go-shorter/store"
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(context.Background(), os.Stderr); err != nil {
 		log.Fatal(err)
 	}
 }
 
-// run is the testable body of main: load config, run Setup, and fall back to
-// appending the error to ./error.log on failure. It returns the original
-// error so callers (including tests) can assert on it; failure to write the
-// fallback log is intentionally swallowed since it's best-effort.
-func run() error {
-	dsn, err := model.DSNFromEnv()
+// run is the testable entry point: it loads config, builds the dependency
+// graph, and serves until the context is cancelled (in main: by SIGINT or
+// SIGTERM). Splitting this from main keeps os.Exit out of the test path.
+func run(ctx context.Context, logOut io.Writer) error {
+	logger := log.New(logOut, "", log.LstdFlags)
+
+	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	if err := model.Setup(dsn); err != nil {
-		if f, ferr := os.OpenFile("error.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); ferr == nil {
-			_ = model.LogMigrationError(f, err)
-			_ = f.Close()
-		}
-		return fmt.Errorf("setup: %w", err)
+
+	db, err := model.Open(cfg.DSN)
+	if err != nil {
+		return fmt.Errorf("db: %w", err)
 	}
-	return nil
+
+	srv := httpapi.NewServer(
+		store.New(db),
+		auth.NewVerifier(cfg.JWTSecret, cfg.JWTIssuer),
+		shorten.New(),
+		cfg.BaseURL,
+	)
+
+	httpSrv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Printf("listening on %s", cfg.Listen)
+		err := httpSrv.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-ctx.Done():
+		logger.Print("shutdown signal received")
+	case err := <-errCh:
+		return err
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	return <-errCh
 }

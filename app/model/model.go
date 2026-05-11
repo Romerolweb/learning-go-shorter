@@ -1,81 +1,45 @@
+// Package model holds the domain types persisted by the service and a thin
+// helper to open a database connection. It deliberately does NOT hold a
+// package-level *gorm.DB: the handle flows by dependency injection so tests
+// can swap it for an in-memory SQLite connection without globals.
 package model
 
 import (
 	"fmt"
-	"io"
-	"os"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
-var db *gorm.DB
-
+// Goly is a single short-link record. The `goly` column carries the public
+// short code and is uniquely indexed so collisions become explicit insert
+// errors rather than silent overwrites.
 type Goly struct {
 	ID       uint64 `json:"id" gorm:"primaryKey"`
 	Redirect string `json:"redirect"`
-	Goly     string `json:"goly" gorm:"unique;not null"`
+	Goly     string `json:"goly" gorm:"uniqueIndex;not null"`
 	Clicked  uint64 `json:"clicked"`
 	Random   bool   `json:"random"`
 }
 
-// DSNFromEnv builds a Postgres DSN from the standard PG* environment
-// variables. It returns an error if any required variable is missing so
-// credentials never need to live in source.
-func DSNFromEnv() (string, error) {
-	host := os.Getenv("PGHOST")
-	port := os.Getenv("PGPORT")
-	user := os.Getenv("PGUSER")
-	password := os.Getenv("PGPASSWORD")
-	dbname := os.Getenv("PGDATABASE")
-
-	missing := []string{}
-	for k, v := range map[string]string{
-		"PGHOST": host, "PGPORT": port, "PGUSER": user,
-		"PGPASSWORD": password, "PGDATABASE": dbname,
-	} {
-		if v == "" {
-			missing = append(missing, k)
-		}
-	}
-	if len(missing) > 0 {
-		return "", fmt.Errorf("missing required environment variables: %v", missing)
-	}
-
-	return fmt.Sprintf(
-		"host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		host, port, user, password, dbname,
-	), nil
-}
-
-// Setup opens a Postgres connection using the given DSN, stores it in the
-// package-level db, and runs AutoMigrate for the Goly model.
-func Setup(dsn string) error {
+// Open opens a Postgres connection and runs the schema migration. It returns
+// the *gorm.DB so callers (typically main) can pass it on to the store.
+func Open(dsn string) (*gorm.DB, error) {
 	conn, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	if err != nil {
-		return fmt.Errorf("open db: %w", err)
+		return nil, fmt.Errorf("open postgres: %w", err)
 	}
-	return setupWithDB(conn)
+	if err := Migrate(conn); err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
-// setupWithDB wires an already-open *gorm.DB into the package and runs the
-// migration. Splitting this out keeps Setup testable without a real Postgres
-// server: tests can call it with an in-memory SQLite handle.
-func setupWithDB(conn *gorm.DB) error {
-	db = conn
-	if err := db.AutoMigrate(&Goly{}); err != nil {
+// Migrate runs AutoMigrate for every type owned by the model package. It is
+// exported so tests can run it against an in-memory SQLite handle.
+func Migrate(conn *gorm.DB) error {
+	if err := conn.AutoMigrate(&Goly{}); err != nil {
 		return fmt.Errorf("auto migrate: %w", err)
 	}
 	return nil
-}
-
-// LogMigrationError appends err to w, returning any write failure. Extracted
-// from the old Setup so the logging path is exercisable in tests and no longer
-// panics on a missing log file.
-func LogMigrationError(w io.Writer, err error) error {
-	if err == nil {
-		return nil
-	}
-	_, werr := fmt.Fprintln(w, err.Error())
-	return werr
 }

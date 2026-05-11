@@ -1,59 +1,38 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
+	"context"
+	"io"
 	"strings"
 	"testing"
 )
 
 func TestRunReturnsConfigErrorWhenEnvMissing(t *testing.T) {
-	for _, v := range []string{"PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"} {
+	for _, v := range []string{"PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "JWT_SECRET"} {
 		t.Setenv(v, "")
 	}
-
-	err := run()
+	err := run(context.Background(), io.Discard)
 	if err == nil {
-		t.Fatal("expected run() to return error when env is empty, got nil")
+		t.Fatal("expected config error when env is empty")
 	}
 	if !strings.Contains(err.Error(), "config:") {
 		t.Errorf("expected wrapped config error, got: %v", err)
 	}
 }
 
-func TestRunReturnsSetupErrorAndWritesErrorLog(t *testing.T) {
+func TestRunReturnsDBErrorWhenUnreachable(t *testing.T) {
 	t.Setenv("PGHOST", "127.0.0.1")
 	t.Setenv("PGPORT", "1")
 	t.Setenv("PGUSER", "u")
 	t.Setenv("PGPASSWORD", "p")
 	t.Setenv("PGDATABASE", "d")
+	t.Setenv("JWT_SECRET", strings.Repeat("k", 32))
 
-	// chdir to a temp dir so the fallback error.log lands somewhere we can
-	// inspect and won't pollute the repo. t.Chdir would be cleaner but
-	// requires Go 1.24+ while go.mod targets 1.20.
-	dir := t.TempDir()
-	prev, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd: %v", err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatalf("Chdir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(prev) })
-
-	err = run()
+	err := run(context.Background(), io.Discard)
 	if err == nil {
-		t.Fatal("expected run() to return error for unreachable DSN, got nil")
+		t.Fatal("expected db error when Postgres is unreachable")
 	}
-	if !strings.Contains(err.Error(), "setup:") {
-		t.Errorf("expected wrapped setup error, got: %v", err)
-	}
-
-	contents, readErr := os.ReadFile(filepath.Join(dir, "error.log"))
-	if readErr != nil {
-		t.Fatalf("expected error.log to be created, read error: %v", readErr)
-	}
-	if len(contents) == 0 {
-		t.Error("error.log is empty; expected the setup error to be appended")
+	if !strings.Contains(err.Error(), "db:") {
+		t.Errorf("expected wrapped db error, got: %v", err)
 	}
 }
