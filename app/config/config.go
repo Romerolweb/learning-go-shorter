@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -65,6 +66,10 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
+// buildDSN constructs a URL-style DSN (postgres://...) so values that may
+// contain spaces, quotes, or other libpq-special characters in passwords or
+// hostnames are escaped by net/url instead of breaking the keyword/value
+// parser pgx falls back to.
 func buildDSN() (string, error) {
 	keys := []string{"PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"}
 	vals := make(map[string]string, len(keys))
@@ -80,11 +85,17 @@ func buildDSN() (string, error) {
 	if len(missing) > 0 {
 		return "", fmt.Errorf("missing required env vars: %s", strings.Join(missing, ", "))
 	}
-	return fmt.Sprintf(
-		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		vals["PGHOST"], vals["PGPORT"], vals["PGUSER"], vals["PGPASSWORD"], vals["PGDATABASE"],
-		getenvDefault("PGSSLMODE", "disable"),
-	), nil
+
+	u := url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(vals["PGUSER"], vals["PGPASSWORD"]),
+		Host:   vals["PGHOST"] + ":" + vals["PGPORT"],
+		Path:   "/" + vals["PGDATABASE"],
+	}
+	q := u.Query()
+	q.Set("sslmode", getenvDefault("PGSSLMODE", "disable"))
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
 func getenvDefault(key, fallback string) string {

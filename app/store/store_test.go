@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"gorm.io/driver/sqlite"
@@ -14,6 +16,26 @@ import (
 func newTestStore(t *testing.T) *GormStore {
 	t.Helper()
 	conn, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := model.Migrate(conn); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return New(conn)
+}
+
+// newConcurrentTestStore returns a store backed by a file-based SQLite DB
+// in WAL mode with a generous busy-timeout. File-based + WAL (rather than
+// shared in-memory cache) is the configuration SQLite is happy to take
+// concurrent writes against without spurious SQLITE_LOCKED errors.
+func newConcurrentTestStore(t *testing.T) *GormStore {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "test.db")
+	conn, err := gorm.Open(
+		sqlite.Open(path+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL"),
+		&gorm.Config{},
+	)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -64,7 +86,7 @@ func TestCreateDuplicateReturnsConflict(t *testing.T) {
 	}
 }
 
-func TestIncrementClicksIsAtomic(t *testing.T) {
+func TestIncrementClicksAccumulates(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	if err := s.Create(ctx, &model.Goly{Redirect: "https://x", Goly: "hit"}); err != nil {
@@ -83,6 +105,46 @@ func TestIncrementClicksIsAtomic(t *testing.T) {
 	}
 	if got.Clicked != 5 {
 		t.Errorf("Clicked = %d, want 5", got.Clicked)
+	}
+}
+
+// TestIncrementClicksConcurrent fires N goroutines at the same code and
+// asserts no updates are lost. This exercises the atomic UPDATE path: a
+// naive read-modify-write would drop increments here.
+func TestIncrementClicksConcurrent(t *testing.T) {
+	s := newConcurrentTestStore(t)
+	ctx := context.Background()
+	if err := s.Create(ctx, &model.Goly{Redirect: "https://x", Goly: "race"}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	const N = 50
+	var wg sync.WaitGroup
+	wg.Add(N)
+	errs := make(chan error, N)
+	start := make(chan struct{})
+	for i := 0; i < N; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := s.IncrementClicks(ctx, "race"); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("IncrementClicks: %v", err)
+	}
+
+	got, err := s.Get(ctx, "race")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Clicked != N {
+		t.Errorf("Clicked = %d, want %d (lost updates)", got.Clicked, N)
 	}
 }
 

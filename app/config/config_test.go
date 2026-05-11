@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -34,8 +35,42 @@ func TestLoadSuccess(t *testing.T) {
 	if cfg.JWTIssuer != "issuer.example" {
 		t.Errorf("JWTIssuer = %q", cfg.JWTIssuer)
 	}
-	if !strings.Contains(cfg.DSN, "dbname=d") {
-		t.Errorf("DSN missing dbname=d: %q", cfg.DSN)
+	// URL-style DSN includes the dbname as the URL path and sslmode in the
+	// query string; this asserts both without pinning the full string.
+	if !strings.HasPrefix(cfg.DSN, "postgres://") {
+		t.Errorf("DSN missing postgres:// prefix: %q", cfg.DSN)
+	}
+	if !strings.Contains(cfg.DSN, "/d?") {
+		t.Errorf("DSN missing dbname path: %q", cfg.DSN)
+	}
+	if !strings.Contains(cfg.DSN, "sslmode=disable") {
+		t.Errorf("DSN missing sslmode=disable: %q", cfg.DSN)
+	}
+}
+
+func TestLoadEscapesPasswordSpecialChars(t *testing.T) {
+	setPG(t)
+	// Password with characters that would break a keyword/value DSN
+	// (spaces, quotes, backslashes, equals signs).
+	t.Setenv("PGPASSWORD", `p@ss "wo rd"\=`)
+	t.Setenv("JWT_SECRET", strings.Repeat("k", 32))
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// The raw password must not appear unescaped in the DSN.
+	if strings.Contains(cfg.DSN, `p@ss "wo rd"\=`) {
+		t.Errorf("DSN contains unescaped password: %q", cfg.DSN)
+	}
+	// And it must round-trip back through url.Parse.
+	u, err := url.Parse(cfg.DSN)
+	if err != nil {
+		t.Fatalf("DSN is not a valid URL: %v (%q)", err, cfg.DSN)
+	}
+	gotPass, _ := u.User.Password()
+	if gotPass != `p@ss "wo rd"\=` {
+		t.Errorf("password round-trip: got %q", gotPass)
 	}
 }
 

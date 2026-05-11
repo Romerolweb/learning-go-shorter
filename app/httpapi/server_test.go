@@ -278,6 +278,84 @@ func TestRedirectNotFound(t *testing.T) {
 	}
 }
 
+func TestCreateRejectsBadCustomCode(t *testing.T) {
+	srv, _ := newServerForTest(t)
+	for _, bad := range []string{
+		"with/slash",
+		"has space",
+		"emoji-\xF0\x9F\x98\x80",
+		"healthz",      // reserved
+		"api",          // reserved
+		"favicon.ico",  // reserved
+		"",             // empty (but goly="" routes to random path, so skip)
+	} {
+		if bad == "" {
+			continue
+		}
+		body, _ := json.Marshal(createRequest{Redirect: "https://example.com", Goly: bad})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(body))
+		req.Header.Set("Authorization", bearer(t))
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("goly=%q status=%d, want 400 (body=%s)", bad, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestCreateRejectsOverlongCustomCode(t *testing.T) {
+	srv, _ := newServerForTest(t)
+	long := strings.Repeat("a", 65)
+	body, _ := json.Marshal(createRequest{Redirect: "https://example.com", Goly: long})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewReader(body))
+	req.Header.Set("Authorization", bearer(t))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", rec.Code)
+	}
+}
+
+func TestClickIncrementBoundedUnderLoad(t *testing.T) {
+	srv, st := newServerForTest(t)
+	if err := st.Create(context.Background(), &model.Goly{Redirect: "https://x", Goly: "go"}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// Stuff the semaphore so the next redirect's increment is dropped, then
+	// verify the redirect itself still returns 302 (no caller-visible
+	// regression).
+	for i := 0; i < cap(srv.clickSlots); i++ {
+		srv.clickSlots <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < cap(srv.clickSlots); i++ {
+			<-srv.clickSlots
+		}
+	}()
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/go", nil))
+	if rec.Code != http.StatusFound {
+		t.Errorf("status = %d, want 302", rec.Code)
+	}
+}
+
+func TestValidateCustomCode(t *testing.T) {
+	good := []string{"a", "Ab1", "with-dash", "with_underscore", "MiX3D"}
+	for _, c := range good {
+		if err := validateCustomCode(c); err != nil {
+			t.Errorf("validateCustomCode(%q) unexpected error: %v", c, err)
+		}
+	}
+	bad := []string{"", "with/slash", "ws ", "emoji😀", "healthz", "api", "favicon.ico", strings.Repeat("a", 65)}
+	for _, c := range bad {
+		if err := validateCustomCode(c); err == nil {
+			t.Errorf("validateCustomCode(%q) expected error, got nil", c)
+		}
+	}
+}
+
 func TestIsValidRedirect(t *testing.T) {
 	good := []string{"http://a.com", "https://a.com/path?x=1", "https://sub.a.co/"}
 	bad := []string{"", "/path", "ftp://a.com", "javascript:alert(1)", "not a url"}

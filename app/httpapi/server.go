@@ -15,8 +15,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 
 	"go-shorter/auth"
 	"go-shorter/model"
@@ -29,6 +31,22 @@ type CodeGenerator interface {
 	Generate() (string, error)
 }
 
+const (
+	maxCustomCodeLen        = 64
+	clickIncrementTimeout   = 5 * time.Second
+	defaultClickConcurrency = 256
+)
+
+// reservedCodes are path values that would collide with a real route or
+// would be unreachable / surprising as redirect targets. Custom codes that
+// match any of these are rejected at create time.
+var reservedCodes = map[string]struct{}{
+	"healthz":     {},
+	"api":         {},
+	"favicon.ico": {},
+	"robots.txt":  {},
+}
+
 type Server struct {
 	store    store.Store
 	verifier *auth.Verifier
@@ -39,6 +57,12 @@ type Server struct {
 	// when the first pick collides. With a 7-char base62 alphabet, > 1
 	// collision in a row is astronomically unlikely.
 	maxCreateRetries int
+
+	// clickSlots is a counting semaphore that bounds the number of in-flight
+	// click-increment goroutines. If acquisition fails (channel full), the
+	// increment is dropped rather than queued — better to lose a click than
+	// to accumulate goroutines under a stalled DB.
+	clickSlots chan struct{}
 }
 
 func NewServer(s store.Store, v *auth.Verifier, g CodeGenerator, baseURL string) *Server {
@@ -48,6 +72,7 @@ func NewServer(s store.Store, v *auth.Verifier, g CodeGenerator, baseURL string)
 		gen:              g,
 		baseURL:          baseURL,
 		maxCreateRetries: 5,
+		clickSlots:       make(chan struct{}, defaultClickConcurrency),
 	}
 }
 
@@ -74,7 +99,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleRedirect(w http.ResponseWriter, r *http.Request) {
 	code := r.PathValue("code")
-	if code == "" || code == "healthz" || code == "favicon.ico" {
+	if code == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if _, reserved := reservedCodes[code]; reserved {
 		http.NotFound(w, r)
 		return
 	}
@@ -87,14 +116,26 @@ func (s *Server) handleRedirect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	// Fire-and-forget the click increment so the redirect latency isn't
-	// gated on the UPDATE round-trip. We detach from the request context
-	// so a client disconnect doesn't cancel the write.
-	go func(code string) {
-		_ = s.store.IncrementClicks(context.Background(), code)
-	}(code)
-
+	s.scheduleClickIncrement(code)
 	http.Redirect(w, r, g.Redirect, http.StatusFound)
+}
+
+// scheduleClickIncrement attempts a non-blocking semaphore acquire and only
+// spawns a goroutine if a slot was free. The increment runs with a detached
+// context (client disconnects don't cancel it) and a per-call timeout so a
+// stalled DB can't pin a slot forever.
+func (s *Server) scheduleClickIncrement(code string) {
+	select {
+	case s.clickSlots <- struct{}{}:
+	default:
+		return // queue full; drop this increment rather than accumulate goroutines
+	}
+	go func(code string) {
+		defer func() { <-s.clickSlots }()
+		ctx, cancel := context.WithTimeout(context.Background(), clickIncrementTimeout)
+		defer cancel()
+		_ = s.store.IncrementClicks(ctx, code)
+	}(code)
 }
 
 type createRequest struct {
@@ -123,6 +164,10 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	g := &model.Goly{Redirect: req.Redirect}
 	if req.Goly != "" {
+		if err := validateCustomCode(req.Goly); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		g.Goly = req.Goly
 		g.Random = false
 		if err := s.store.Create(r.Context(), g); err != nil {
@@ -210,4 +255,28 @@ func isValidRedirect(raw string) bool {
 		return false
 	}
 	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+// validateCustomCode rejects user-supplied short codes that would be
+// unreachable through the {code} route pattern (anything with '/'), would
+// shadow real routes (reserved names), or fall outside the safe charset.
+// The charset matches the random generator: ASCII letters, digits, '-', '_'.
+func validateCustomCode(code string) error {
+	if l := len(code); l == 0 || l > maxCustomCodeLen {
+		return fmt.Errorf("goly must be 1-%d characters", maxCustomCodeLen)
+	}
+	for _, r := range code {
+		switch {
+		case r >= 'a' && r <= 'z',
+			r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9',
+			r == '-', r == '_':
+		default:
+			return errors.New("goly may only contain letters, digits, '-' or '_'")
+		}
+	}
+	if _, reserved := reservedCodes[code]; reserved {
+		return fmt.Errorf("goly %q is reserved", code)
+	}
+	return nil
 }

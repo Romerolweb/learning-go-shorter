@@ -41,6 +41,9 @@ func run(ctx context.Context, logOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("db: %w", err)
 	}
+	if sqlDB, err := db.DB(); err == nil {
+		defer func() { _ = sqlDB.Close() }()
+	}
 
 	srv := httpapi.NewServer(
 		store.New(db),

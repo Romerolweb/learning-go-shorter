@@ -80,8 +80,9 @@ func bearerToken(header string) (string, error) {
 	if header == "" {
 		return "", errors.New("missing Authorization header")
 	}
+	// RFC 6750 §2.1: the "Bearer" scheme name is case-insensitive.
 	const prefix = "Bearer "
-	if !strings.HasPrefix(header, prefix) {
+	if len(header) < len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
 		return "", errors.New("Authorization header must use Bearer scheme")
 	}
 	raw := strings.TrimSpace(header[len(prefix):])

@@ -138,6 +138,27 @@ func TestMiddlewareRejectsMissingHeader(t *testing.T) {
 	}
 }
 
+func TestMiddlewareAcceptsLowercaseBearer(t *testing.T) {
+	v := NewVerifier(testSecret, "")
+	h := v.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	tok := mint(t, testSecret, jwt.MapClaims{
+		"sub": "u",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}, jwt.SigningMethodHS256)
+
+	for _, scheme := range []string{"Bearer ", "bearer ", "BEARER ", "BeArEr "} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", scheme+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Errorf("scheme %q: status = %d, want 204", scheme, rec.Code)
+		}
+	}
+}
+
 func TestMiddlewareRejectsBadScheme(t *testing.T) {
 	v := NewVerifier(testSecret, "")
 	h := v.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
